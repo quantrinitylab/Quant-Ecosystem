@@ -2603,7 +2603,9 @@ Scope: docs/quant-architecture/33-implementation-status.md; apps/quantmail/src/a
 Dependencies: QM-SCREEN-000; QM-SCREEN-015; QM-SCREEN-017.
 
 ## QM-PLAT-013 — QuantGit/QuantMail developer identity must not claim unverified live infrastructure
-Status: [ ] TODO
+Status: [~] IN_PROGRESS
+Owner: muse-main
+Branch: fix/qm-plat-013-dev-identity-live-infra
 Finding: QuantGit UI constructs clone URLs and developer-facing identity from local username state, while the audited page contains seeded workspace sessions and product/tool names that resemble live infrastructure. The UI must not imply a repository, CI, MCP server, agent, deployment or model is available merely because a local state object names it.
 Required: backend-authoritative capability discovery, repository existence checks, signed/authorized clone endpoint generation, explicit unavailable states, and provenance for operational cards. Cross-app creator links must use typed resource references and reauthorization.
 Dependencies: QM-SCREEN-013; ecosystem resource/context contract.
@@ -3840,7 +3842,9 @@ Scope: apps/quantai/backend/services/mcp-bridge.service.ts; MCP HTTP/stdio trans
 Dependencies: QM-QUANTY-001; QM-BACK-005; connector/credential security architecture.
 
 ## QM-QUANTY-011 — Quanty MCP tool discovery must be live, schema-validated and policy-filtered
-Status: [ ] TODO
+Status: [~] IN_PROGRESS
+Owner: muse-main
+Branch: fix/qm-quanty-011-live-mcp-tool-discovery
 Finding: the QuantMail Quanty planner contains a TODO stating the LLM planner should call the model with listTools() as function schemas and currently falls back to a local planner. The Gmail MCP client caches tools/list permanently after the first call and its server notification handling does not process tool-list changes. The QuantAI connector catalog advertises browser tools such as browser.navigate/read/search while QM-QUANTY-006 shows the current browser runtime does not execute them.
 Required: establish one canonical live capability projection. Discover tools from authoritative registries/MCP servers, validate input/output schemas, filter by authenticated grants, resource scope, risk, plan/credits and runtime availability, and expose only executable tools to the model. Separate advertised, enabled and executable capability states. Support bounded refresh/change notifications, schema versions and capability fingerprints. A static UI catalog must never by itself make a capability model-callable.
 Tests: every advertised tool has an executable handler and valid schema; destructive tools have policy/approval; revoked connectors disappear from model projection; disabled runtime cannot be called; stale schemas are rejected; MCP list changes propagate; args/results conform; selection/execution/verification are observable.
