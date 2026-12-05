@@ -226,7 +226,10 @@ describe('Phase 2B POST /conversations/:id/screen-capture', () => {
   it('DIRECT: the other member allowScreenshots opt-out suppresses the notice (notified:false, no row)', async () => {
     await app.close();
     auth = { userId: VIEWER, username: 'Viewer User' };
-    await build({ [OTHER]: { allowScreenshots: true } });
+    // Prefs live at preferences.chatSettings.privacy (privacy.service.ts);
+    // a flat { allowScreenshots } block is ignored and reads as default
+    // (allowScreenshots:false), so the opt-out must be nested.
+    await build({ [OTHER]: { chatSettings: { privacy: { allowScreenshots: true } } } });
     const res = await capture(DIRECT, { kind: 'screenshot' });
     expect(res.statusCode).toBe(201);
     const body = res.json() as { data: { notified: boolean; systemMessageId: string | null } };
