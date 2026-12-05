@@ -94,6 +94,24 @@ describe('dependency audit gate', () => {
     expect(result.stderr).toContain('did not return JSON');
   });
 
+  it('fails closed when pnpm audit itself returns an error report', () => {
+    // Firsthand 2026-12-05: the egress proxy 403s the audit endpoint, so
+    // `pnpm audit --json` returns {"error": {...}} with zero findings. The
+    // gate must fail on that, not report a clean graph.
+    const input = fixture({
+      error: {
+        code: 'ERR_PNPM_AUDIT_BAD_RESPONSE',
+        message:
+          'The audit endpoint (at https://registry.npmjs.org/-/npm/v1/security/audits) responded with 403: {"detail":"POST /-/npm/v1/security/audits not permitted by policy","error":"policy_denied"}',
+      },
+    });
+
+    const result = run(input);
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain('pnpm audit failed');
+    expect(result.stderr).not.toContain('critical=0 high=0 moderate=0');
+  });
+
   it('keeps the audit parser and live high-severity gate wired into CI', () => {
     const workflow = readFileSync(join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
     const packageJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
