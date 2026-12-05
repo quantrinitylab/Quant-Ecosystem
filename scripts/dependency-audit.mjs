@@ -53,6 +53,12 @@ function normalizeAudit(report) {
   if (!report || typeof report !== 'object' || Array.isArray(report)) {
     throw new Error('Audit report must be a JSON object');
   }
+  // Fail closed: when the audit endpoint itself errors (registry 403, network
+  // failure, ...), pnpm audit returns {"error": {...}} with no findings. Without
+  // this check the gate would report 0 vulnerabilities and pass — a false green.
+  if (report.error && typeof report.error === 'object') {
+    throw new Error(`pnpm audit failed: ${report.error.message ?? report.error.code ?? 'unknown audit error'}`);
+  }
 
   const findings = [];
   if (report.vulnerabilities && typeof report.vulnerabilities === 'object') {

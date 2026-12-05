@@ -234,6 +234,18 @@ describe('sanitizeEmailHtml', () => {
   it('returns empty string for empty input', () => {
     expect(sanitizeEmailHtml('')).toBe('');
   });
+
+  it('returns empty string when DOMPurify cannot parse the input (null fragment, fail-closed)', async () => {
+    // DOMPurify 3.5 types sanitize(..., RETURN_DOM_FRAGMENT) as
+    // DocumentFragment | null; the null arm must not crash the callers below.
+    const dompurify = (await import('dompurify')).default;
+    const spy = vi.spyOn(dompurify, 'sanitize').mockReturnValueOnce(null as never);
+    try {
+      expect(sanitizeEmailHtml('<p>unparseable</p>')).toBe('');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe('sanitizeCodeHighlight', () => {
