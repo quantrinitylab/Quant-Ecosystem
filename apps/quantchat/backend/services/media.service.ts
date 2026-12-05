@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import { createAppError } from '@quant/server-core';
+import type { SnapMediaExpirer } from './disappearing.service';
 
 export interface PresignedUploadResult {
   uploadUrl: string;
@@ -15,6 +16,12 @@ export interface MediaMetadata {
   contentType: string;
   uploadedAt: Date;
   url: string;
+  /**
+   * Phase 1B: true once the disappearing sweep expired this snap.
+   * Fetches after expiry answer 410 Gone (MEDIA_EXPIRED), never bytes.
+   * In-memory today (no durable registry) — a restart clears it.
+   */
+  expired: boolean;
 }
 
 export interface MediaStorageConfig {
@@ -31,7 +38,7 @@ const DEFAULT_CONFIG: MediaStorageConfig = {
   uploadExpiry: 3600,
 };
 
-export class MediaService {
+export class MediaService implements SnapMediaExpirer {
   private metadata: Map<string, MediaMetadata> = new Map();
   private config: MediaStorageConfig;
 
@@ -82,6 +89,7 @@ export class MediaService {
       contentType,
       uploadedAt: new Date(),
       url: `${this.config.baseUrl}/${key}`,
+      expired: false, // Phase 1B: snaps start live.
     };
     this.metadata.set(mediaId, meta);
 
@@ -108,7 +116,41 @@ export class MediaService {
     if (meta.userId !== requesterUserId) {
       throw createAppError('Only the media owner can access this media', 403, 'NOT_MEDIA_OWNER');
     }
+    // Phase 1B: expired snaps answer 410 Gone — after expiry the bytes are
+    // gone even for the owner. The owner (403) gate runs first so a
+    // non-owner learns nothing new from an expired row.
+    if (meta.expired) {
+      throw createAppError('Media has expired', 410, 'MEDIA_EXPIRED');
+    }
     return meta;
+  }
+
+  /**
+   * SnapMediaExpirer port (Phase 1B). SYSTEM-ONLY: called by the
+   * disappearing sweep worker — never exposed on a route. Marks the media
+   * expired so later fetches answer 410 Gone. Unknown ids are ignored
+   * (already gone). No owner gate here: the worker is not an owner.
+   */
+  async expireSnapMedia(mediaId: string): Promise<void> {
+    const meta = this.metadata.get(mediaId);
+    if (!meta) return;
+    meta.expired = true;
+  }
+
+  /**
+   * Owner-visible expiry marker. Prefer expireSnapMedia() (system) — this
+   * is the owner-gated convenience for any future user-facing "expire my
+   * snap" surface.
+   */
+  async markSnapMediaExpired(mediaId: string, requesterUserId: string): Promise<void> {
+    const meta = this.metadata.get(mediaId);
+    if (!meta) {
+      throw createAppError('Media not found', 404, 'MEDIA_NOT_FOUND');
+    }
+    if (meta.userId !== requesterUserId) {
+      throw createAppError('Only the media owner can access this media', 403, 'NOT_MEDIA_OWNER');
+    }
+    await this.expireSnapMedia(mediaId);
   }
 
   async deleteMedia(mediaId: string, requesterUserId: string): Promise<void> {
