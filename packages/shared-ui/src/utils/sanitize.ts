@@ -88,8 +88,9 @@ function stripDarkModeHostileStyles(root: ParentNode): void {
  * opener, and remote images load lazily without a referrer, so a tracking pixel
  * cannot learn which message was opened from which mailbox.
  *
- * Returns '' during SSR (no DOM to sanitize against); callers render their
- * plain-text fallback until the browser can clean the markup.
+ * Returns '' during SSR (no DOM to sanitize against) or when the input cannot
+ * be parsed; callers render their plain-text fallback until the browser can
+ * clean the markup.
  */
 export function sanitizeEmailHtml(html: string): string {
   if (typeof window === 'undefined') return '';
@@ -102,6 +103,15 @@ export function sanitizeEmailHtml(html: string): string {
     ADD_ATTR: ['target', 'rel'],
     RETURN_DOM_FRAGMENT: true,
   });
+
+  if (fragment === null) {
+    // DOMPurify returns null when the input cannot be parsed (e.g. malformed
+    // XHTML). Fail closed like the SSR path above — never hand a null fragment
+    // to the DOM helpers below. (DOMPurify 3.5 types this honestly; 3.4 typed
+    // the same call as non-null, so the latent crash only surfaced with the
+    // 3.5.1 security bump.)
+    return '';
+  }
 
   for (const anchor of Array.from(fragment.querySelectorAll('a[href]'))) {
     anchor.setAttribute('target', '_blank');
