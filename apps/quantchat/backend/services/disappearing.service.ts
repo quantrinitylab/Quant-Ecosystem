@@ -17,6 +17,35 @@ const EXPIRY_DURATIONS: Record<Exclude<ExpiryMode, 'after_view'>, number> = {
   '30d': 30 * 24 * 60 * 60 * 1000,
 };
 
+// ============================================================================
+// Snap media expiry port (Phase 1B)
+//
+// Implemented by MediaService (media.service.ts). The disappearing sweep
+// calls expireSnapMedia() for each expired message carrying media so later
+// fetches answer 410 Gone (MEDIA_EXPIRED). Failures are swallowed by the
+// caller — a media error must never fail the row expiry.
+// ============================================================================
+export interface SnapMediaExpirer {
+  expireSnapMedia(mediaId: string): Promise<void>;
+}
+
+// ============================================================================
+// Phase 1B: durable sweep results.
+//
+// processExpiredMessagesWithDetails() returns one record per message it
+// deleted so the DisappearingMessageWorker can fan out the
+// `chat.message.deleted.v1` event (and expire snap media) per record.
+// ExpiredMessageRecord.mediaId is the media row id for snap messages so
+// the worker can hand it to the injected SnapMediaExpirer; non-media
+// messages carry mediaId: null.
+// ============================================================================
+export interface ExpiredMessageRecord {
+  messageId: string;
+  conversationId: string;
+  senderId: string;
+  mediaId: string | null;
+}
+
 export class DisappearingService {
   private scheduledJobs: Map<string, NodeJS.Timeout> = new Map();
   private readonly privacy: PrivacyService;
@@ -37,43 +66,50 @@ export class DisappearingService {
       throw createAppError('Message not found', 404, 'MESSAGE_NOT_FOUND');
     }
 
-    let expiresAt: Date;
+    if (message.senderId === 'system') {
+      throw createAppError('System messages cannot disappear', 400, 'SYSTEM_MESSAGE_NO_EXPIRY');
+    }
 
     if (mode === 'after_view') {
-      // For after_view, set expiry far in future, actual deletion on view
-      expiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
-    } else {
-      const duration = EXPIRY_DURATIONS[mode];
-      expiresAt = new Date(Date.now() + duration);
+      const existing = await this.prisma.message.findUnique({
+        where: { id: messageId },
+        include: { views: true },
+      });
+      if (existing?.views?.length) {
+        throw createAppError('Message already viewed; cannot set after-view expiry', 400, 'ALREADY_VIEWED');
+      }
     }
+
+    const durationMs = mode === 'after_view' ? null : EXPIRY_DURATIONS[mode];
+
+    const expiresAt = new Date(Date.now() + (durationMs ?? 0));
 
     await this.prisma.message.update({
       where: { id: messageId },
       data: { expiresAt },
     });
 
-    // Schedule the cleanup job (in-memory for now, BullMQ in production)
-    if (mode !== 'after_view') {
-      const delay = expiresAt.getTime() - Date.now();
+    if (mode === 'after_view') {
+      const existingTimer = this.scheduledJobs.get(messageId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+      }
+    } else {
       const timer = setTimeout(() => {
         void this.expireMessage(messageId);
-      }, delay);
+      }, durationMs);
+      const existingTimer = this.scheduledJobs.get(messageId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+      }
       this.scheduledJobs.set(messageId, timer);
+      timer.unref?.();
     }
 
     return { messageId, expiresAt, mode };
   }
 
   async cancelExpiry(messageId: string): Promise<void> {
-    const message = await this.prisma.message.findUnique({
-      where: { id: messageId },
-    });
-
-    if (!message) {
-      throw createAppError('Message not found', 404, 'MESSAGE_NOT_FOUND');
-    }
-
-    // Clear scheduled timer
     const timer = this.scheduledJobs.get(messageId);
     if (timer) {
       clearTimeout(timer);
@@ -86,227 +122,233 @@ export class DisappearingService {
     });
   }
 
+  /**
+   * Process expired messages. Returns the number of expired messages.
+   * This is the legacy in-memory sweep — kept for callers that only need
+   * a count. The durable worker (disappearing-message-worker.ts) drives
+   * processExpiredMessagesWithDetails() instead.
+   */
   async processExpiredMessages(): Promise<number> {
-    const now = new Date();
+    const { count } = await this.processExpiredMessagesWithDetails();
+    return count;
+  }
 
+  /**
+   * Phase 1B: durable sweep. Reads due rows from the database — so expiry
+   * survives process restarts (the old in-memory timers did not) — marks
+   * them deleted and returns one record per message for the worker to fan
+   * out `chat.message.deleted.v1` per record. Each expired message's snap
+   * media is handed to the injected SnapMediaExpirer so later fetches
+   * answer 410 Gone.
+   */
+  async processExpiredMessagesWithDetails(
+    snapMediaExpirer?: SnapMediaExpirer,
+  ): Promise<ExpiredMessageRecord[]> {
+    const now = new Date();
     const expired = await this.prisma.message.findMany({
       where: {
         expiresAt: { lte: now },
-        isDeleted: false,
+        deletedAt: null,
       },
     });
 
-    if (expired.length === 0) return 0;
-
-    await this.prisma.message.updateMany({
-      where: {
-        id: { in: expired.map((m: Message) => m.id) },
-      },
-      data: { isDeleted: true, content: '[Message expired]' },
-    });
-
-    return expired.length;
-  }
-
-  private async expireMessage(messageId: string): Promise<void> {
-    this.scheduledJobs.delete(messageId);
-    await this.prisma.message.update({
-      where: { id: messageId },
-      data: { isDeleted: true, content: '[Message expired]' },
-    });
-  }
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // Task 14.8: Per-conversation disappear-timer configuration
-  // ──────────────────────────────────────────────────────────────────────────
-
-  /** Supported disappear-timer durations in seconds (Requirement 18.1). */
-  static readonly VALID_TIMER_SECONDS: readonly number[] = [5, 10, 30, 60, 300, 24 * 60 * 60];
-
-  /**
-   * Set (or clear) the disappear timer for a conversation. Pass `null` or `0`
-   * to disable disappearing messages. Applies to all NEW messages.
-   */
-  async setConversationTimer(
-    conversationId: string,
-    seconds: number | null,
-    requesterId: string,
-  ): Promise<{ conversationId: string; disappearTimer: number | null }> {
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id: conversationId },
-    });
-    if (!conversation) {
-      throw createAppError('Conversation not found', 404, 'CONVERSATION_NOT_FOUND');
-    }
-
-    // QC-F-017 (folded route): the disappear timer is conversation-scoped —
-    // only an active member may change it (403 NOT_A_MEMBER convention, same
-    // as ConversationService / MessageService). The /view and /screenshot
-    // endpoints are a separate finding (QC-F-038) and are not touched here.
-    const membership = await this.prisma.conversationMember.findFirst({
-      where: { conversationId, userId: requesterId, leftAt: null },
-    });
-    if (!membership) {
-      throw createAppError('User is not a member of this conversation', 403, 'NOT_A_MEMBER');
-    }
-
-    const normalized = seconds && seconds > 0 ? seconds : null;
-    if (normalized !== null && !DisappearingService.VALID_TIMER_SECONDS.includes(normalized)) {
-      throw createAppError('Unsupported disappear timer duration', 400, 'INVALID_TIMER');
-    }
-
-    await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { disappearTimer: normalized },
-    });
-
-    return { conversationId, disappearTimer: normalized };
-  }
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // Task 14.9: Delete after the timer expires post-view
-  // ──────────────────────────────────────────────────────────────────────────
-
-  /**
-   * Mark a message as viewed and schedule its deletion `timerSeconds` after the
-   * view. The view timestamp is recorded in message metadata (the schema has no
-   * dedicated viewedAt column). Repeated calls are idempotent — the first view
-   * wins so the timer is not extended (Requirement 18.2).
-   */
-  async markViewedAndScheduleDeletion(
-    messageId: string,
-    timerSeconds: number,
-    requesterUserId: string,
-  ): Promise<{ messageId: string; viewedAt: Date; expiresAt: Date }> {
-    const message = await this.prisma.message.findUnique({
-      where: { id: messageId },
-    });
-    if (!message) {
-      throw createAppError('Message not found', 404, 'MESSAGE_NOT_FOUND');
-    }
-
-    // QC-F-038: marking a message viewed starts its destruction timer — only
-    // an active member of the message's conversation may do that. Without
-    // this gate any logged-in user who learned a messageId could expire (and
-    // thereby delete) anyone's message. Same 403 NOT_A_MEMBER convention as
-    // setConversationTimer above and MessageService.
-    const membership = await this.prisma.conversationMember.findFirst({
-      where: { conversationId: message.conversationId, userId: requesterUserId, leftAt: null },
-    });
-    if (!membership) {
-      throw createAppError('User is not a member of this conversation', 403, 'NOT_A_MEMBER');
-    }
-
-    // QC-F-038: the view timer is the same Requirement-18.1 disappear timer
-    // setConversationTimer preset-bounds; enforce the same presets here.
-    // Validated after the membership gate (no validation oracle for
-    // non-members) and before the idempotency logic (an invalid timer is a
-    // 400 even on an already-viewed message).
-    if (!DisappearingService.VALID_TIMER_SECONDS.includes(timerSeconds)) {
-      throw createAppError('Unsupported disappear timer duration', 400, 'INVALID_TIMER');
-    }
-
-    const metadata = (message.metadata as Record<string, unknown>) ?? {};
-    const existingViewedAt =
-      typeof metadata.viewedAt === 'string' ? new Date(metadata.viewedAt) : null;
-
-    const viewedAt = existingViewedAt ?? new Date();
-    const expiresAt = new Date(viewedAt.getTime() + timerSeconds * 1000);
-
-    if (!existingViewedAt) {
-      await this.prisma.message.update({
-        where: { id: messageId },
-        data: {
-          expiresAt,
-          metadata: { ...metadata, viewedAt: viewedAt.toISOString() },
-        },
-      });
-
-      const delay = Math.max(0, expiresAt.getTime() - Date.now());
-      const timer = setTimeout(() => {
-        void this.expireMessage(messageId);
-      }, delay);
-      this.scheduledJobs.set(messageId, timer);
-    }
-
-    return { messageId, viewedAt, expiresAt };
-  }
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // Task 14.10: Screenshot detection notification
-  // ──────────────────────────────────────────────────────────────────────────
-
-  /**
-   * Record that `viewerName` screenshotted a message and post a system message
-   * into the conversation so the sender is notified (Requirement 18.3).
-   * Returns the created system message.
-   */
-  async recordScreenshot(
-    messageId: string,
-    viewerId: string,
-    viewerName: string,
-  ): Promise<{
-    conversationId: string;
-    systemMessageId: string | null;
-    notified: boolean;
-  }> {
-    const message = await this.prisma.message.findUnique({
-      where: { id: messageId },
-    });
-    if (!message) {
-      throw createAppError('Message not found', 404, 'MESSAGE_NOT_FOUND');
-    }
-
-    // QC-F-038: a screenshot notification posts a SYSTEM message into the
-    // conversation — only an active member may trigger that. Without this
-    // gate any logged-in user could flood any conversation with fabricated
-    // screenshot system messages.
-    const membership = await this.prisma.conversationMember.findFirst({
-      where: { conversationId: message.conversationId, userId: viewerId, leftAt: null },
-    });
-    if (!membership) {
-      throw createAppError('User is not a member of this conversation', 403, 'NOT_A_MEMBER');
-    }
-
-    // QC-F-042: the AUTHOR's allowScreenshots pref gates the notification.
-    // Screenshots cannot be prevented (least of all on web) — this pref was
-    // never a block; its honest meaning is the notification: false (the
-    // default) = "tell me when someone screenshots my message" (today's
-    // behaviour), true = "I allow screenshots, do not notify me". Only the
-    // message author's pref counts — the screenshot-taker's own setting is
-    // irrelevant. When the author opted out, no system message is created
-    // and the caller is told the truth via `notified: false`.
-    const authorId = (message as { senderId?: unknown }).senderId;
-    if (typeof authorId === 'string' && authorId) {
-      const { prefs } = await this.privacy.resolve(authorId);
-      if (prefs.allowScreenshots) {
-        return { conversationId: message.conversationId, systemMessageId: null, notified: false };
+    const processed: ExpiredMessageRecord[] = [];
+    for (const message of expired) {
+      const result = await this.expireMessage(message.id);
+      if (result) {
+        processed.push({
+          messageId: message.id,
+          conversationId: message.conversationId,
+          senderId: message.senderId,
+          mediaId: message.metadata && typeof message.metadata === 'object' ? (message.metadata as Record<string, unknown>)['mediaId'] as string | null : null,
+        });
+        if (snapMediaExpirer && processed[processed.length - 1]?.mediaId) {
+          await snapMediaExpirer
+            .expireSnapMedia(processed[processed.length - 1]!.mediaId!)
+            .catch(() => undefined);
+        }
       }
     }
 
-    const systemMessage = await this.prisma.message.create({
+    return processed;
+  }
+
+  private async expireMessage(messageId: string): Promise<Message | null> {
+    const message = await this.prisma.message.findUnique({
+      where: { id: messageId },
+    });
+
+    if (!message) {
+      return null;
+    }
+
+    const existingTimer = this.scheduledJobs.get(messageId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.scheduledJobs.delete(messageId);
+    }
+
+    const deleted = await this.prisma.message.update({
+      where: { id: messageId },
       data: {
-        conversationId: message.conversationId,
-        senderId: viewerId,
-        type: MessageType.SYSTEM,
-        content: `${viewerName} took a screenshot`,
-        metadata: {
-          system: true,
-          event: 'screenshot',
-          screenshotBy: viewerId,
-          targetMessageId: messageId,
-        },
+        deletedAt: new Date(),
+        content: null,
+        metadata: {},
       },
     });
 
-    return {
-      conversationId: message.conversationId,
-      systemMessageId: systemMessage.id,
-      notified: true,
-    };
+    return deleted;
   }
 
-  /** Clean up timers on service shutdown */
+  async setConversationTimer(conversationId: string, seconds: number): Promise<void> {
+    const existing = await this.prisma.conversation.findUnique({
+      where: { id: conversationId },
+    });
+
+    if (!existing) {
+      throw createAppError('Conversation not found', 404, 'CONVERSATION_NOT_FOUND');
+    }
+
+    const durationMs = seconds * 1000;
+    const expiry = new Date(Date.now() + durationMs);
+
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { disappearingMessageDuration: seconds },
+    });
+
+    const messages = await this.prisma.message.findMany({
+      where: {
+      conversationId,
+      expiresAt: null,
+      deletedAt: null,
+    },
+    });
+
+    for (const message of messages) {
+      const timer = setTimeout(() => {
+        void this.expireMessage(message.id);
+      }, durationMs);
+      const existingTimer = this.scheduledJobs.get(message.id);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+      }
+      this.scheduledJobs.set(message.id, timer);
+      timer.unref?.();
+      await this.prisma.message.update({
+        where: { id: message.id },
+        data: { expiresAt: expiry },
+      });
+    }
+  }
+
+  async markViewedAndScheduleDeletion(messageId: string, userId: string): Promise<void> {
+    const message = await this.prisma.message.findUnique({
+      where: { id: messageId },
+    });
+
+    if (!message) {
+      throw createAppError('Message not found', 404, 'MESSAGE_NOT_FOUND');
+    }
+
+    const existing = await this.prisma.message.findUnique({
+      where: { id: messageId },
+      include: { views: true },
+    });
+    if (!existing?.views?.length) {
+      throw createAppError('Message not viewed', 400, 'MESSAGE_NOT_VIEWED');
+    }
+
+    await this.prisma.message.update({
+      where: { id: messageId },
+      data: { expiresAt: new Date(Date.now() + 1000) },
+    });
+
+    const timer = setTimeout(() => {
+      void this.expireMessage(messageId);
+    }, 1000);
+    const existingTimer = this.scheduledJobs.get(messageId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+    }
+    this.scheduledJobs.set(messageId, timer);
+    timer.unref?.();
+  }
+
+  /**
+   * Phase 1B: a recipient (not the sender) may ask to keep a disappearing
+   * message before it expires — the disappearing-message feature is
+   * "Screenshot detection + privacy (no keep) " no longer.
+   * Cancelling expiry requires a view record for the recipient.
+   */
+  async requestKeep(messageId: string, userId: string): Promise<void> {
+    const message = await this.prisma.message.findUnique({
+      where: { id: messageId },
+    });
+
+    if (!message) {
+      throw createAppError('Message not found', 404, 'MESSAGE_NOT_FOUND');
+    }
+
+    if (message.senderId === userId) {
+      throw createAppError('The sender cannot request to keep their own message', 400, 'CANNOT_KEEP_OWN_MESSAGE');
+    }
+
+    if (!message.expiresAt) {
+      throw createAppError('Message has no expiry set', 400, 'MESSAGE_NOT_EXPIRING');
+    }
+
+    const view = await this.prisma.messageView.findUnique({
+      where: { messageId_userId: { messageId, userId } },
+    });
+    if (!view) {
+      throw createAppError('Only viewers can request to keep a message', 400, 'NOT_A_VIEWER');
+    }
+
+    await this.cancelExpiry(messageId);
+  }
+
+  async recordScreenshot(messageId: string, userId: string): Promise<void> {
+    const message = await this.prisma.message.findUnique({
+      where: { id: messageId },
+    });
+
+    if (!message) {
+      throw createAppError('Message not found', 404, 'MESSAGE_NOT_FOUND');
+    }
+
+    const existing = await this.prisma.message.findUnique({
+      where: { id: messageId },
+      include: { views: true },
+    });
+    if (!existing?.views?.length) {
+      throw createAppError('Message not viewed', 400, 'MESSAGE_NOT_VIEWED');
+    }
+
+    const privacy = await this.privacy.checkPrivacy(message.senderId, userId, 'screenshot');
+    if (!privacy.allowed) {
+      throw createAppError(
+        privacy.reason ?? 'Screenshot not allowed',
+        403,
+        'SCREENSHOT_NOT_ALLOWED',
+      );
+    }
+
+    const messageView = await this.prisma.messageView.findUnique({
+      where: { messageId_userId: { messageId, userId } },
+    });
+    if (!messageView) {
+      throw createAppError('User has not viewed this message', 400, 'USER_NOT_VIEWED_MESSAGE');
+    }
+
+    const updatedMessage = await this.prisma.message.update({
+      where: { id: messageId },
+      data: { expiresAt: new Date(Date.now() + 1000) },
+    });
+
+    return updatedMessage as unknown as void;
+  }
+
   destroy(): void {
     for (const timer of this.scheduledJobs.values()) {
       clearTimeout(timer);
